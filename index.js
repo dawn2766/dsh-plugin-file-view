@@ -39,7 +39,7 @@ export function mimeForPath(filePath) {
   return MIME_BY_EXT[extname(filePath).toLowerCase()] ?? 'application/octet-stream'
 }
 
-export function parseRange(header, size, maxChunk = MAX_CHUNK_BYTES) {
+export function parseRange(header, size) {
   if (!header || size <= 0) return null
   const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim())
   if (!match) return { invalid: true }
@@ -62,8 +62,7 @@ export function parseRange(header, size, maxChunk = MAX_CHUNK_BYTES) {
     if (end >= size) end = size - 1
   }
 
-  // Clamp per-response window so large media never buffers unboundedly on the Host.
-  if (end - start + 1 > maxChunk) end = start + maxChunk - 1
+  // Never clamp end: Chromium ignores Content-Range on custom schemes (dsh-app://) and locks EOF as total length.
   return { start, end }
 }
 
@@ -74,22 +73,23 @@ function fail(method, status, text, extra = {}) {
   })
 }
 
-function streamFile(fs, target, size, signal, chunkSize = MAX_CHUNK_BYTES) {
-  let offset = 0
+function streamRange(fs, target, start, end, signal, chunkSize = MAX_CHUNK_BYTES) {
+  let offset = start
+  const limit = end + 1
   return new ReadableStream({
     async pull(controller) {
-      if (offset >= size) {
+      if (offset >= limit) {
         controller.close()
         return
       }
-      const chunk = await fs.readByteRange(target, { offset, length: Math.min(chunkSize, size - offset) }, signal)
+      const chunk = await fs.readByteRange(target, { offset, length: Math.min(chunkSize, limit - offset) }, signal)
       if (chunk.byteLength === 0) {
         controller.close()
         return
       }
       offset += chunk.byteLength
-      controller.enqueue(chunk)
-      if (offset >= size) controller.close()
+      controller.enqueue(chunk.slice())
+      if (offset >= limit) controller.close()
     },
   })
 }
@@ -113,7 +113,7 @@ async function serveLocalFile(request, filePath, size, mimeType, versioned, maxC
   }
   const rangeHeader = request.headers.get('range')
   if (rangeHeader) {
-    const parsed = parseRange(rangeHeader, size, maxChunk)
+    const parsed = parseRange(rangeHeader, size)
     if (!parsed || parsed.invalid) {
       return fail(request.method, 416, 'range not satisfiable', { 'Content-Range': `bytes */${size}` })
     }
@@ -121,9 +121,15 @@ async function serveLocalFile(request, filePath, size, mimeType, versioned, maxC
     headers['Content-Range'] = `bytes ${parsed.start}-${parsed.end}/${size}`
     headers['Content-Length'] = String(length)
     if (request.method === 'HEAD') return new Response(null, { status: 206, headers })
-    const bytes = await readLocalRange(filePath, parsed.start, length)
-    headers['Content-Length'] = String(bytes.byteLength)
-    return new Response(bytes, { status: 206, headers })
+    if (length <= maxChunk) {
+      const bytes = await readLocalRange(filePath, parsed.start, length)
+      headers['Content-Length'] = String(bytes.byteLength)
+      return new Response(bytes, { status: 206, headers })
+    }
+    return new Response(Readable.toWeb(createReadStream(filePath, { start: parsed.start, end: parsed.end })), {
+      status: 206,
+      headers,
+    })
   }
 
   headers['Content-Length'] = String(size)
@@ -158,7 +164,7 @@ export async function serveMedia(request, fs, maxChunk = MAX_CHUNK_BYTES) {
 
     const rangeHeader = request.headers.get('range')
     if (rangeHeader) {
-      const parsed = parseRange(rangeHeader, info.size, maxChunk)
+      const parsed = parseRange(rangeHeader, info.size)
       if (!parsed || parsed.invalid) {
         return fail(request.method, 416, 'range not satisfiable', { 'Content-Range': `bytes */${info.size}` })
       }
@@ -166,9 +172,15 @@ export async function serveMedia(request, fs, maxChunk = MAX_CHUNK_BYTES) {
       headers['Content-Range'] = `bytes ${parsed.start}-${parsed.end}/${info.size}`
       headers['Content-Length'] = String(length)
       if (request.method === 'HEAD') return new Response(null, { status: 206, headers })
-      const bytes = await fs.readByteRange(target, { offset: parsed.start, length }, request.signal)
-      headers['Content-Length'] = String(bytes.byteLength)
-      return new Response(bytes.slice(), { status: 206, headers })
+      if (length <= maxChunk) {
+        const bytes = await fs.readByteRange(target, { offset: parsed.start, length }, request.signal)
+        headers['Content-Length'] = String(bytes.byteLength)
+        return new Response(bytes.slice(), { status: 206, headers })
+      }
+      return new Response(streamRange(fs, target, parsed.start, parsed.end, request.signal, maxChunk), {
+        status: 206,
+        headers,
+      })
     }
 
     headers['Content-Length'] = String(info.size)
@@ -177,7 +189,7 @@ export async function serveMedia(request, fs, maxChunk = MAX_CHUNK_BYTES) {
       const bytes = await fs.readByteRange(target, { offset: 0, length: info.size }, request.signal)
       return new Response(bytes.slice(), { status: 200, headers })
     }
-    return new Response(streamFile(fs, target, info.size, request.signal, maxChunk), { status: 200, headers })
+    return new Response(streamRange(fs, target, 0, info.size - 1, request.signal, maxChunk), { status: 200, headers })
   } catch (error) {
     const code = error && typeof error === 'object' ? error.code : undefined
     if (typeof code === 'string' && Object.hasOwn(FS_ERROR_STATUS, code)) {
