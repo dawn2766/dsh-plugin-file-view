@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <mask id="fv-play-cut">
+      <rect width="36" height="36" fill="#ffffff"/>
+      <path d="M15.2 13.4C15.2 12.75 15.92 12.35 16.47 12.7L23.55 17.3C24.04 17.62 24.04 18.38 23.55 18.7L16.47 23.3C15.92 23.65 15.2 23.25 15.2 22.6V13.4Z" fill="#000000"/>
+    </mask>
+  </defs>
+  <rect x="6" y="8" width="24" height="20" rx="4" fill="#2E78B7" mask="url(#fv-play-cut)"/>
+</svg>

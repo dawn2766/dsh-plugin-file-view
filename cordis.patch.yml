@@ -1,0 +1,3 @@
+- insert:
+    - id: file-view
+      name: 'dsh-plugin-file-view'
