@@ -1,6 +1,11 @@
+import { createReadStream, existsSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { extname, isAbsolute } from 'node:path'
+import { Readable } from 'node:stream'
+import { createAudioCache } from './audio-extract.js'
 
 export const MEDIA_ROUTE = '/api/file-view-media'
+export const AUDIO_ROUTE = '/api/file-view-audio'
 export const MAX_CHUNK_BYTES = 4 * 1024 * 1024
 
 // Extensible MIME table: add new extensions here as more previewers are added.
@@ -89,6 +94,47 @@ function streamFile(fs, target, size, signal, chunkSize = MAX_CHUNK_BYTES) {
   })
 }
 
+async function readLocalRange(filePath, offset, length) {
+  const handle = await open(filePath, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(length)
+    const { bytesRead } = await handle.read(buf, 0, length, offset)
+    return buf.subarray(0, bytesRead)
+  } finally {
+    await handle.close()
+  }
+}
+
+async function serveLocalFile(request, filePath, size, mimeType, versioned, maxChunk = MAX_CHUNK_BYTES) {
+  const headers = {
+    ...BASE_HEADERS,
+    'Content-Type': mimeType,
+    'Cache-Control': versioned ? 'private, max-age=31536000, immutable' : 'private, no-store',
+  }
+  const rangeHeader = request.headers.get('range')
+  if (rangeHeader) {
+    const parsed = parseRange(rangeHeader, size, maxChunk)
+    if (!parsed || parsed.invalid) {
+      return fail(request.method, 416, 'range not satisfiable', { 'Content-Range': `bytes */${size}` })
+    }
+    const length = parsed.end - parsed.start + 1
+    headers['Content-Range'] = `bytes ${parsed.start}-${parsed.end}/${size}`
+    headers['Content-Length'] = String(length)
+    if (request.method === 'HEAD') return new Response(null, { status: 206, headers })
+    const bytes = await readLocalRange(filePath, parsed.start, length)
+    headers['Content-Length'] = String(bytes.byteLength)
+    return new Response(bytes, { status: 206, headers })
+  }
+
+  headers['Content-Length'] = String(size)
+  if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
+  if (size <= maxChunk) {
+    const bytes = await readLocalRange(filePath, 0, size)
+    return new Response(bytes, { status: 200, headers })
+  }
+  return new Response(Readable.toWeb(createReadStream(filePath)), { status: 200, headers })
+}
+
 export async function serveMedia(request, fs, maxChunk = MAX_CHUNK_BYTES) {
   const params = new URL(request.url).searchParams
   const filePath = params.get('path')
@@ -141,13 +187,57 @@ export async function serveMedia(request, fs, maxChunk = MAX_CHUNK_BYTES) {
   }
 }
 
+export async function serveAudio(request, fs, audioCache, maxChunk = MAX_CHUNK_BYTES) {
+  const params = new URL(request.url).searchParams
+  const filePath = params.get('path')
+  if (!filePath || filePath.includes('\0') || !isAbsolute(filePath)) {
+    return fail(request.method, 400, 'absolute path required')
+  }
+
+  try {
+    const target = await fs.resolve(filePath, { signal: request.signal })
+    const info = await fs.stat(target, request.signal)
+    if (!info) return fail(request.method, 404, 'not found')
+    if (info.type !== 'file') return fail(request.method, 403, 'not a regular file')
+
+    const localPath = typeof fs.processPath === 'function' ? fs.processPath(target) : filePath
+    if (!localPath || !existsSync(localPath)) {
+      return new Response(null, { status: 204, headers: { ...BASE_HEADERS, 'Cache-Control': 'private, no-store' } })
+    }
+
+    const cacheKey = `${target.targetKey || localPath}\0${info.version || ''}`
+    const extracted = await audioCache.getOrExtract(cacheKey, localPath, request.signal)
+    if (extracted.kind !== 'audio') {
+      return new Response(null, { status: 204, headers: { ...BASE_HEADERS, 'Cache-Control': 'private, no-store' } })
+    }
+    const versioned = params.get('v') === info.version
+    return await serveLocalFile(request, extracted.filePath, extracted.size, extracted.mimeType, versioned, maxChunk)
+  } catch (error) {
+    const code = error && typeof error === 'object' ? error.code : undefined
+    if (typeof code === 'string' && Object.hasOwn(FS_ERROR_STATUS, code)) {
+      return fail(request.method, FS_ERROR_STATUS[code], code)
+    }
+    throw error
+  }
+}
+
 export const inject = ['connection', 'fs']
 
 export function apply(ctx) {
+  const audioCache = createAudioCache()
+  ctx.effect(() => () => { audioCache.dispose() }, 'dsh-plugin-file-view: audio cache')
+
   ctx.effect(() => ctx.connection.fetch.register({
     path: MEDIA_ROUTE,
     methods: ['GET', 'HEAD'],
     requestBody: 'buffered',
     fetch: (request) => serveMedia(request, ctx.fs),
   }), 'dsh-plugin-file-view: /api/file-view-media')
+
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: AUDIO_ROUTE,
+    methods: ['GET', 'HEAD'],
+    requestBody: 'buffered',
+    fetch: (request) => serveAudio(request, ctx.fs, audioCache),
+  }), 'dsh-plugin-file-view: /api/file-view-audio')
 }

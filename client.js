@@ -3,10 +3,13 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useEffect, useMemo, useState } = React
+    const { useEffect, useMemo, useRef, useState } = React
 
     const NS = 'fileView'
     const MEDIA_ENDPOINT = 'api/file-view-media'
+    const AUDIO_ENDPOINT = 'api/file-view-audio'
+    // Containers commonly carrying AAC/AC3 audio that stock Electron's open-source ffmpeg.dll cannot decode.
+    const PROPRIETARY_AUDIO_EXTS = new Set(['mp4', 'm4v', 'mov', 'mkv', 'avi', '3gp'])
 
     const LOCALES = {
       en: {
@@ -17,6 +20,11 @@ window.__ModuleLoader__.load({
         duration: 'Duration',
         resolution: 'Resolution',
         size: 'Size',
+        audioPreparing: 'Preparing audio...',
+        audioCompat: 'Compat audio',
+        mute: 'Mute',
+        unmute: 'Unmute',
+        volume: 'Volume',
       },
       zh: {
         videoTitle: '视频',
@@ -26,16 +34,37 @@ window.__ModuleLoader__.load({
         duration: '时长',
         resolution: '分辨率',
         size: '大小',
+        audioPreparing: '音频解码中...',
+        audioCompat: '兼容音轨',
+        mute: '静音',
+        unmute: '取消静音',
+        volume: '音量',
       },
     }
 
-    function buildMediaUrl(absolutePath, version, revision) {
+    function runtimeSupportsAac() {
+      try {
+        const v = document.createElement('video')
+        return v.canPlayType('audio/mp4; codecs="mp4a.40.2"') !== ''
+      } catch {
+        return true
+      }
+    }
+
+    function extOf(filePath) {
+      if (!filePath) return ''
+      const base = filePath.replace(/\\/g, '/').split('/').pop() || ''
+      const dot = base.lastIndexOf('.')
+      return dot > 0 ? base.slice(dot + 1).toLowerCase() : ''
+    }
+
+    function buildRouteUrl(endpoint, absolutePath, version, revision) {
       if (!absolutePath) return undefined
       const base = document.baseURI
       if (!/^https?:/i.test(base) && !base.startsWith('dsh-app://app/')) return undefined
       const params = new URLSearchParams({ path: absolutePath, rev: String(revision) })
       if (version) params.set('v', version)
-      return new URL(`${MEDIA_ENDPOINT}?${params.toString()}`, base).href
+      return new URL(`${endpoint}?${params.toString()}`, base).href
     }
 
     function formatDuration(seconds) {
@@ -70,16 +99,79 @@ window.__ModuleLoader__.load({
       const revision = request ? request.revision : 0
 
       const mediaUrl = useMemo(
-        () => buildMediaUrl(absolutePath, version, revision),
+        () => buildRouteUrl(MEDIA_ENDPOINT, absolutePath, version, revision),
         [absolutePath, version, revision],
       )
+      const audioUrl = useMemo(
+        () => buildRouteUrl(AUDIO_ENDPOINT, absolutePath, version, revision),
+        [absolutePath, version, revision],
+      )
+
+      const preEnableAudio = useMemo(
+        () => !runtimeSupportsAac() && PROPRIETARY_AUDIO_EXTS.has(extOf(absolutePath)),
+        [absolutePath],
+      )
+
+      const videoRef = useRef(null)
+      const audioRef = useRef(null)
+      const nativeAudioRef = useRef(false)
+
       const [info, setInfo] = useState(null)
       const [failed, setFailed] = useState(false)
+      const [wantAudio, setWantAudio] = useState(preEnableAudio)
+      // 'idle' | 'loading' | 'ready' | 'none'
+      const [audioState, setAudioState] = useState('idle')
+      const [volume, setVolume] = useState(1)
+      const [muted, setMuted] = useState(false)
 
       useEffect(() => {
+        nativeAudioRef.current = false
         setInfo(null)
         setFailed(false)
-      }, [mediaUrl])
+        setWantAudio(preEnableAudio)
+        setAudioState('idle')
+      }, [mediaUrl, preEnableAudio])
+
+      // Probe /api/file-view-audio via HEAD so silent videos (204) never trigger media errors.
+      useEffect(() => {
+        if (!wantAudio || !audioUrl || nativeAudioRef.current) return
+        const controller = new AbortController()
+        setAudioState('loading')
+        fetch(audioUrl, { method: 'HEAD', signal: controller.signal })
+          .then((res) => {
+            if (controller.signal.aborted) return
+            setAudioState(res.status === 200 || res.status === 206 ? 'ready' : 'none')
+          })
+          .catch(() => {
+            if (!controller.signal.aborted) setAudioState('none')
+          })
+        return () => { controller.abort() }
+      }, [wantAudio, audioUrl])
+
+      useEffect(() => {
+        const audio = audioRef.current
+        if (!audio) return
+        audio.volume = volume
+        audio.muted = muted
+      }, [volume, muted, audioState])
+
+      function syncPlay() {
+        const video = videoRef.current
+        const audio = audioRef.current
+        if (!video || !audio || nativeAudioRef.current) return
+        audio.volume = volume
+        audio.muted = muted
+        audio.playbackRate = video.playbackRate || 1
+        if (Math.abs(audio.currentTime - video.currentTime) > 0.12) {
+          try { audio.currentTime = video.currentTime } catch {}
+        }
+        audio.play().catch(() => {})
+      }
+
+      function syncPause() {
+        const audio = audioRef.current
+        if (audio && !audio.paused) audio.pause()
+      }
 
       if (!request) return null
 
@@ -106,10 +198,15 @@ window.__ModuleLoader__.load({
       if (dur) metaParts.push(`${t('duration')}: ${dur}`)
       const sz = formatBytes(fileBytes)
       if (sz) metaParts.push(`${t('size')}: ${sz}`)
+      if (audioState === 'loading') metaParts.push(t('audioPreparing'))
+      else if (audioState === 'ready') metaParts.push(t('audioCompat'))
+
+      const showAudioControls = audioState === 'ready'
 
       return h('div', { style: containerStyle, 'data-file-view-viewer': 'video' },
         h('div', { style: stageStyle },
           h('video', {
+            ref: videoRef,
             key: mediaUrl,
             src: mediaUrl,
             controls: true,
@@ -121,13 +218,109 @@ window.__ModuleLoader__.load({
               setInfo({ width: el.videoWidth, height: el.videoHeight, duration: el.duration })
               if (version) request.loaded(version)
             },
+            onPlay: syncPlay,
+            onPlaying: syncPlay,
+            onPause: syncPause,
+            onWaiting: syncPause,
+            onEnded: syncPause,
+            onSeeking: () => {
+              const video = videoRef.current
+              const audio = audioRef.current
+              if (video && audio && !nativeAudioRef.current) {
+                try { audio.currentTime = video.currentTime } catch {}
+              }
+            },
+            onSeeked: () => {
+              const video = videoRef.current
+              const audio = audioRef.current
+              if (!video || !audio || nativeAudioRef.current) return
+              try { audio.currentTime = video.currentTime } catch {}
+              if (!video.paused) audio.play().catch(() => {})
+            },
+            onRateChange: () => {
+              const video = videoRef.current
+              const audio = audioRef.current
+              if (video && audio) audio.playbackRate = video.playbackRate || 1
+            },
+            onVolumeChange: () => {
+              const video = videoRef.current
+              if (!video) return
+              setVolume(video.volume)
+              setMuted(video.muted)
+            },
+            onTimeUpdate: () => {
+              const video = videoRef.current
+              if (!video) return
+              const decoded = video.webkitAudioDecodedByteCount
+              if (typeof decoded === 'number' && decoded > 0) {
+                // Native video audio is active; disable companion track to avoid echo.
+                if (!nativeAudioRef.current) {
+                  nativeAudioRef.current = true
+                  syncPause()
+                  setAudioState('none')
+                }
+                return
+              }
+              if (!wantAudio && audioState === 'idle' && !video.paused && video.currentTime > 0.35
+                && typeof decoded === 'number' && decoded === 0) {
+                setWantAudio(true)
+                return
+              }
+              const audio = audioRef.current
+              if (audio && !video.paused && !audio.paused && Math.abs(audio.currentTime - video.currentTime) > 0.25) {
+                try { audio.currentTime = video.currentTime } catch {}
+              }
+            },
             onError: () => {
               setFailed(true)
               request.failed()
             },
           }),
+          showAudioControls && audioUrl && h('audio', {
+            ref: audioRef,
+            key: audioUrl,
+            src: audioUrl,
+            preload: 'auto',
+            style: { display: 'none' },
+            onCanPlay: () => {
+              const video = videoRef.current
+              if (video && !video.paused) syncPlay()
+            },
+            onError: () => {
+              setAudioState('none')
+            },
+          }),
         ),
-        metaParts.length > 0 && h('div', { style: metaBarStyle }, metaParts.join('  ·  ')),
+        (metaParts.length > 0 || showAudioControls) && h('div', { style: metaBarStyle },
+          h('span', { style: metaTextStyle }, metaParts.join('  ·  ')),
+          showAudioControls && h('div', { style: audioControlStyle },
+            h('button', {
+              type: 'button',
+              title: muted || volume === 0 ? t('unmute') : t('mute'),
+              'aria-label': muted || volume === 0 ? t('unmute') : t('mute'),
+              onClick: () => {
+                const nextMuted = !muted
+                setMuted(nextMuted)
+                if (!nextMuted && volume === 0) setVolume(1)
+              },
+              style: muteButtonStyle,
+            }, muted || volume === 0 ? '🔇' : '🔊'),
+            h('input', {
+              type: 'range',
+              min: 0,
+              max: 1,
+              step: 0.05,
+              value: muted ? 0 : volume,
+              'aria-label': t('volume'),
+              onChange: (e) => {
+                const next = Number(e.currentTarget.value)
+                setVolume(next)
+                setMuted(next === 0)
+              },
+              style: volumeSliderStyle,
+            }),
+          ),
+        ),
       )
     }
 
@@ -167,13 +360,46 @@ window.__ModuleLoader__.load({
 
     const metaBarStyle = {
       flex: '0 0 auto',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: '10px',
       fontSize: '12px',
       lineHeight: 1.4,
       color: 'var(--dsw-alias-label-secondary)',
       fontFamily: 'var(--dsw-font-sans, system-ui, sans-serif)',
+      minWidth: 0,
+    }
+
+    const metaTextStyle = {
       whiteSpace: 'nowrap',
       overflow: 'hidden',
       textOverflow: 'ellipsis',
+      minWidth: 0,
+    }
+
+    const audioControlStyle = {
+      flex: '0 0 auto',
+      display: 'flex',
+      alignItems: 'center',
+      gap: '6px',
+    }
+
+    const muteButtonStyle = {
+      padding: '2px 5px',
+      fontSize: '12px',
+      lineHeight: 1,
+      borderRadius: '4px',
+      cursor: 'pointer',
+      border: '0.5px solid var(--dsw-alias-border-l2)',
+      background: 'var(--dsw-alias-bg-layer-2)',
+      color: 'var(--dsw-alias-label-primary)',
+    }
+
+    const volumeSliderStyle = {
+      width: '72px',
+      cursor: 'pointer',
+      accentColor: 'var(--dsw-alias-label-primary)',
     }
 
     const centerBoxStyle = {

@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-file-view",
-  "version": "0.1.0",
-  "description": "Lightweight, extensible file preview plugin for the DeepSeek Harness sidebar (currently adds video preview).",
+  "version": "0.2.0",
+  "description": "Lightweight, extensible file preview plugin for the DeepSeek Harness sidebar (currently adds video preview with audio codec compatibility).",
   "license": "MIT",
   "type": "module",
   "exports": {
@@ -12,6 +12,7 @@
   },
   "files": [
     "index.js",
+    "audio-extract.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

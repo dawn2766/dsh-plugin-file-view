@@ -4,7 +4,7 @@ A lightweight, zero-dependency, extensible DeepSeek Harness (DSH) plugin that ad
 
 ## Supported Formats
 
-- **Video**: `.mp4`, `.webm`, `.ogv`, `.mov`, `.m4v`, `.mkv`, `.avi`, `.3gp` (authenticated HTTP Range streaming via `/api/file-view-media`, supporting large files and seeking; actual playback depends on codecs supported by the browser/Electron runtime).
+- **Video**: `.mp4`, `.webm`, `.ogv`, `.mov`, `.m4v`, `.mkv`, `.avi`, `.3gp` (authenticated HTTP Range streaming via `/api/file-view-media`, plus automatic synced companion audio via `/api/file-view-audio` using `ffmpeg`, Windows Media Foundation, or macOS `afconvert` when the Electron runtime lacks proprietary audio codecs such as AAC).
 
 ## Install
 
