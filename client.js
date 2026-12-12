@@ -8,6 +8,7 @@ window.__ModuleLoader__.load({
     const NS = 'fileView'
     const MEDIA_ENDPOINT = 'api/file-view-media'
     const AUDIO_ENDPOINT = 'api/file-view-audio'
+    const VIDEO_EXTS = ['mp4', 'webm', 'ogv', 'mov', 'm4v', 'mkv', 'avi', '3gp']
     // Containers commonly carrying AAC/AC3 audio that stock Electron's open-source ffmpeg.dll cannot decode.
     const PROPRIETARY_AUDIO_EXTS = new Set(['mp4', 'm4v', 'mov', 'mkv', 'avi', '3gp'])
 
@@ -50,6 +51,8 @@ window.__ModuleLoader__.load({
         return true
       }
     }
+
+    const SUPPORTS_AAC = runtimeSupportsAac()
 
     function extOf(filePath) {
       if (!filePath) return ''
@@ -108,7 +111,7 @@ window.__ModuleLoader__.load({
       )
 
       const preEnableAudio = useMemo(
-        () => !runtimeSupportsAac() && PROPRIETARY_AUDIO_EXTS.has(extOf(absolutePath)),
+        () => !SUPPORTS_AAC && PROPRIETARY_AUDIO_EXTS.has(extOf(absolutePath)),
         [absolutePath],
       )
 
@@ -118,23 +121,23 @@ window.__ModuleLoader__.load({
 
       const [info, setInfo] = useState(null)
       const [failed, setFailed] = useState(false)
-      const [wantAudio, setWantAudio] = useState(preEnableAudio)
+      const [wantAudioUrl, setWantAudioUrl] = useState(null)
       // 'idle' | 'loading' | 'ready' | 'none'
       const [audioState, setAudioState] = useState('idle')
       const [volume, setVolume] = useState(1)
       const [muted, setMuted] = useState(false)
+      const wantAudio = preEnableAudio || wantAudioUrl === mediaUrl
 
       useEffect(() => {
         nativeAudioRef.current = false
         setInfo(null)
         setFailed(false)
-        setWantAudio(preEnableAudio)
         setAudioState('idle')
-      }, [mediaUrl, preEnableAudio])
+      }, [mediaUrl])
 
       // Probe /api/file-view-audio via HEAD so silent videos (204) never trigger media errors.
       useEffect(() => {
-        if (!wantAudio || !audioUrl || nativeAudioRef.current) return
+        if (failed || !wantAudio || !audioUrl || nativeAudioRef.current) return
         const controller = new AbortController()
         setAudioState('loading')
         fetch(audioUrl, { method: 'HEAD', signal: controller.signal })
@@ -146,7 +149,7 @@ window.__ModuleLoader__.load({
             if (!controller.signal.aborted) setAudioState('none')
           })
         return () => { controller.abort() }
-      }, [wantAudio, audioUrl])
+      }, [failed, wantAudio, audioUrl])
 
       useEffect(() => {
         const audio = audioRef.current
@@ -159,6 +162,7 @@ window.__ModuleLoader__.load({
         const video = videoRef.current
         const audio = audioRef.current
         if (!video || !audio || nativeAudioRef.current) return
+        if (Number.isFinite(audio.duration) && video.currentTime >= audio.duration) return
         audio.volume = volume
         audio.muted = muted
         audio.playbackRate = video.playbackRate || 1
@@ -171,6 +175,14 @@ window.__ModuleLoader__.load({
       function syncPause() {
         const audio = audioRef.current
         if (audio && !audio.paused) audio.pause()
+      }
+
+      function syncTime() {
+        const video = videoRef.current
+        const audio = audioRef.current
+        if (!video || !audio || nativeAudioRef.current) return false
+        try { audio.currentTime = video.currentTime } catch {}
+        return true
       }
 
       if (!request) return null
@@ -223,19 +235,9 @@ window.__ModuleLoader__.load({
             onPause: syncPause,
             onWaiting: syncPause,
             onEnded: syncPause,
-            onSeeking: () => {
-              const video = videoRef.current
-              const audio = audioRef.current
-              if (video && audio && !nativeAudioRef.current) {
-                try { audio.currentTime = video.currentTime } catch {}
-              }
-            },
+            onSeeking: syncTime,
             onSeeked: () => {
-              const video = videoRef.current
-              const audio = audioRef.current
-              if (!video || !audio || nativeAudioRef.current) return
-              try { audio.currentTime = video.currentTime } catch {}
-              if (!video.paused) audio.play().catch(() => {})
+              if (syncTime() && videoRef.current && !videoRef.current.paused) syncPlay()
             },
             onRateChange: () => {
               const video = videoRef.current
@@ -263,7 +265,7 @@ window.__ModuleLoader__.load({
               }
               if (!wantAudio && audioState === 'idle' && !video.paused && video.currentTime > 0.35
                 && typeof decoded === 'number' && decoded === 0) {
-                setWantAudio(true)
+                setWantAudioUrl(mediaUrl)
                 return
               }
               const audio = audioRef.current
@@ -276,7 +278,7 @@ window.__ModuleLoader__.load({
               request.failed()
             },
           }),
-          showAudioControls && audioUrl && h('audio', {
+          showAudioControls && h('audio', {
             ref: audioRef,
             key: audioUrl,
             src: audioUrl,
@@ -300,8 +302,13 @@ window.__ModuleLoader__.load({
               'aria-label': muted || volume === 0 ? t('unmute') : t('mute'),
               onClick: () => {
                 const nextMuted = !muted
+                const nextVol = !nextMuted && volume === 0 ? 1 : volume
                 setMuted(nextMuted)
-                if (!nextMuted && volume === 0) setVolume(1)
+                if (nextVol !== volume) setVolume(nextVol)
+                if (videoRef.current) {
+                  videoRef.current.muted = nextMuted
+                  videoRef.current.volume = nextVol
+                }
               },
               style: muteButtonStyle,
             }, muted || volume === 0 ? '🔇' : '🔊'),
@@ -316,6 +323,10 @@ window.__ModuleLoader__.load({
                 const next = Number(e.currentTarget.value)
                 setVolume(next)
                 setMuted(next === 0)
+                if (videoRef.current) {
+                  videoRef.current.volume = next
+                  videoRef.current.muted = next === 0
+                }
               },
               style: volumeSliderStyle,
             }),
@@ -437,8 +448,8 @@ window.__ModuleLoader__.load({
     const VIEWERS = [
       {
         id: 'dsh-plugin-file-view/video',
-        extensions: ['mp4', 'webm', 'ogv', 'mov', 'm4v', 'mkv', 'avi', '3gp'],
-        binaryExtensions: ['mp4', 'webm', 'ogv', 'mov', 'm4v', 'mkv', 'avi', '3gp'],
+        extensions: VIDEO_EXTS,
+        binaryExtensions: VIDEO_EXTS,
         loading: 'renderer',
         titleKey: 'videoTitle',
         Component: VideoBody,

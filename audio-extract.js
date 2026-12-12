@@ -1,16 +1,18 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+const WIN_ROOT = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
 const CSC_PATHS = [
-  'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',
-  'C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe',
+  join(WIN_ROOT, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+  join(WIN_ROOT, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
 ]
 
 const MF_HELPER_VERSION = 'v1'
+const DEFAULT_EXEC_TIMEOUT_MS = 60_000
 
 // Minimal Windows Media Foundation audio extractor (decodes AAC/MP3/AC3/WMA/etc. -> 16-bit PCM WAV).
 // Exit codes: 0 = ok, 2 = no audio stream in file, 1 = other failure.
@@ -210,15 +212,35 @@ static class Program {
 }
 `
 
-function runExec(cmd, args, signal) {
+function abortError() {
+  return Object.assign(new Error('aborted'), { code: 'FS_ABORTED' })
+}
+
+function runExec(cmd, args, signal, timeout = DEFAULT_EXEC_TIMEOUT_MS) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { windowsHide: true, signal, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(cmd, args, { windowsHide: true, signal, timeout, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
       if (!err) return resolve({ code: 0, stdout, stderr })
       if (err.code === 'ENOENT') return resolve({ code: -1, notFound: true, stdout, stderr })
       if (err.name === 'AbortError') return resolve({ code: -2, aborted: true, stdout, stderr })
       resolve({ code: typeof err.code === 'number' ? err.code : 1, stdout, stderr })
     })
   })
+}
+
+async function runExtractor(cmd, args, outPath, mimeType, minBytes, signal) {
+  const res = await runExec(cmd, args, signal)
+  if (res.aborted) {
+    await unlink(outPath).catch(() => {})
+    throw abortError()
+  }
+  if (res.code === 0) {
+    const st = await stat(outPath).catch(() => null)
+    if (st && st.size > minBytes) {
+      return { ok: true, result: { kind: 'audio', filePath: outPath, mimeType, size: st.size } }
+    }
+  }
+  await unlink(outPath).catch(() => {})
+  return { ok: false, res }
 }
 
 let mfHelperPromise = null
@@ -236,10 +258,16 @@ async function ensureWinMfHelper() {
         await writeFile(csPath, MF_CS_SOURCE, 'utf8')
         const res = await runExec(csc, ['/nologo', '/optimize+', '/target:exe', `/out:${tmpExe}`, csPath])
         if (res.code !== 0 || !existsSync(tmpExe)) return null
-        if (!existsSync(exePath)) {
-          await writeFile(exePath, await import('node:fs/promises').then((m) => m.readFile(tmpExe))).catch(() => {})
+        try {
+          await rename(tmpExe, exePath)
+          return exePath
+        } catch {
+          if (existsSync(exePath)) {
+            await unlink(tmpExe).catch(() => {})
+            return exePath
+          }
+          return tmpExe
         }
-        return existsSync(exePath) ? exePath : tmpExe
       } finally {
         await unlink(csPath).catch(() => {})
         if (existsSync(exePath)) await unlink(tmpExe).catch(() => {})
@@ -252,25 +280,14 @@ async function ensureWinMfHelper() {
 export async function extractAudioTrack(inputPath, outputBase, signal) {
   // 1. Prefer ffmpeg if present on PATH (compact Opus in Ogg, natively supported by stock Electron).
   const oggPath = `${outputBase}.ogg`
-  const ff = await runExec('ffmpeg', [
+  const ff = await runExtractor('ffmpeg', [
     '-v', 'error', '-y', '-i', inputPath,
     '-vn', '-map', '0:a:0', '-c:a', 'libopus', '-b:a', '96k',
     oggPath,
-  ], signal)
-  if (ff.aborted) {
-    await unlink(oggPath).catch(() => {})
-    throw Object.assign(new Error('aborted'), { code: 'FS_ABORTED' })
-  }
-  if (!ff.notFound) {
-    if (ff.code === 0) {
-      const st = await stat(oggPath).catch(() => null)
-      if (st && st.size > 0) return { kind: 'audio', filePath: oggPath, mimeType: 'audio/ogg', size: st.size }
-    }
-    await unlink(oggPath).catch(() => {})
-    if (/matches no streams|does not contain any stream/i.test(ff.stderr || '')) {
-      return { kind: 'no-audio' }
-    }
-    return { kind: 'unsupported' }
+  ], oggPath, 'audio/ogg', 0, signal)
+  if (ff.ok) return ff.result
+  if (!ff.res.notFound && /matches no streams|does not contain any stream/i.test(ff.res.stderr || '')) {
+    return { kind: 'no-audio' }
   }
 
   // 2. Windows built-in Media Foundation decoder (zero external dependencies).
@@ -278,64 +295,91 @@ export async function extractAudioTrack(inputPath, outputBase, signal) {
     const helper = await ensureWinMfHelper()
     if (!helper) return { kind: 'unsupported' }
     const wavPath = `${outputBase}.wav`
-    const res = await runExec(helper, [inputPath, wavPath], signal)
-    if (res.aborted) {
-      await unlink(wavPath).catch(() => {})
-      throw Object.assign(new Error('aborted'), { code: 'FS_ABORTED' })
-    }
-    if (res.code === 0) {
-      const st = await stat(wavPath).catch(() => null)
-      if (st && st.size > 44) return { kind: 'audio', filePath: wavPath, mimeType: 'audio/wav', size: st.size }
-    }
-    await unlink(wavPath).catch(() => {})
-    return res.code === 2 ? { kind: 'no-audio' } : { kind: 'unsupported' }
+    const mf = await runExtractor(helper, [inputPath, wavPath], wavPath, 'audio/wav', 44, signal)
+    if (mf.ok) return mf.result
+    return mf.res.code === 2 ? { kind: 'no-audio' } : { kind: 'unsupported' }
   }
 
   // 3. macOS built-in afconvert decoder.
   if (process.platform === 'darwin') {
     const wavPath = `${outputBase}.wav`
-    const res = await runExec('afconvert', ['-f', 'WAVE', '-d', 'LEI16', inputPath, wavPath], signal)
-    if (res.aborted) {
-      await unlink(wavPath).catch(() => {})
-      throw Object.assign(new Error('aborted'), { code: 'FS_ABORTED' })
-    }
-    if (res.code === 0) {
-      const st = await stat(wavPath).catch(() => null)
-      if (st && st.size > 44) return { kind: 'audio', filePath: wavPath, mimeType: 'audio/wav', size: st.size }
-    }
-    await unlink(wavPath).catch(() => {})
-    return { kind: 'unsupported' }
+    const af = await runExtractor('afconvert', ['-f', 'WAVE', '-d', 'LEI16', inputPath, wavPath], wavPath, 'audio/wav', 44, signal)
+    if (af.ok) return af.result
   }
 
   return { kind: 'unsupported' }
 }
 
 // Bounded LRU cache of extracted audio files in os.tmpdir(), cleaned up on eviction and dispose.
-export function createAudioCache(maxEntries = 6) {
-  const cacheDir = join(tmpdir(), `dsh-file-view-audio-${process.pid}-${Date.now().toString(36)}`)
+export function createAudioCache(maxEntries = 6, extract = extractAudioTrack) {
   const entries = new Map()
   const inflight = new Map()
-  let dirReady = false
+  let cacheDir = null
+  let dirPromise = null
+  let disposed = false
 
   async function ensureDir() {
-    if (dirReady) return
-    await mkdir(cacheDir, { recursive: true })
-    dirReady = true
+    if (cacheDir) return cacheDir
+    if (!dirPromise) {
+      dirPromise = mkdtemp(join(tmpdir(), 'dsh-file-view-audio-')).then((dir) => {
+        cacheDir = dir
+        return dir
+      })
+    }
+    return dirPromise
+  }
+
+  function waitOnTask(task, signal) {
+    if (disposed || signal?.aborted) return Promise.reject(abortError())
+    task.waiters += 1
+    return new Promise((resolve, reject) => {
+      let settled = false
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        task.waiters -= 1
+        if (task.waiters === 0) task.controller.abort()
+        reject(abortError())
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      task.promise.then(
+        (val) => {
+          if (settled) return
+          settled = true
+          signal?.removeEventListener('abort', onAbort)
+          resolve(val)
+        },
+        (err) => {
+          if (settled) return
+          settled = true
+          signal?.removeEventListener('abort', onAbort)
+          reject(err)
+        },
+      )
+    })
   }
 
   async function getOrExtract(key, inputPath, signal) {
+    if (disposed || signal?.aborted) throw abortError()
     if (entries.has(key)) {
       const hit = entries.get(key)
       entries.delete(key)
       entries.set(key, hit)
       return hit
     }
-    if (inflight.has(key)) return inflight.get(key)
+    if (inflight.has(key)) return waitOnTask(inflight.get(key), signal)
 
-    const work = (async () => {
-      await ensureDir()
+    const controller = new AbortController()
+    const task = { controller, waiters: 0, promise: null }
+    task.promise = (async () => {
+      const dir = await ensureDir()
+      if (disposed || controller.signal.aborted) throw abortError()
       const hash = createHash('sha256').update(key).digest('hex').slice(0, 16)
-      const result = await extractAudioTrack(inputPath, join(cacheDir, hash), signal)
+      const result = await extract(inputPath, join(dir, hash), controller.signal)
+      if (disposed) {
+        if (result?.filePath) await unlink(result.filePath).catch(() => {})
+        throw abortError()
+      }
       if (result.kind === 'audio' || result.kind === 'no-audio') {
         entries.set(key, result)
         while (entries.size > maxEntries) {
@@ -346,16 +390,27 @@ export function createAudioCache(maxEntries = 6) {
       }
       return result
     })().finally(() => { inflight.delete(key) })
+    task.promise.catch(() => {})
 
-    inflight.set(key, work)
-    return work
+    inflight.set(key, task)
+    return waitOnTask(task, signal)
+  }
+
+  function invalidate(key) {
+    const old = entries.get(key)
+    if (!old) return
+    entries.delete(key)
+    if (old.filePath) unlink(old.filePath).catch(() => {})
   }
 
   async function dispose() {
-    entries.clear()
+    disposed = true
+    for (const task of inflight.values()) task.controller.abort()
     inflight.clear()
-    if (dirReady) await rm(cacheDir, { recursive: true, force: true }).catch(() => {})
+    entries.clear()
+    const dir = cacheDir || (dirPromise ? await dirPromise.catch(() => null) : null)
+    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {})
   }
 
-  return { getOrExtract, dispose }
+  return { getOrExtract, invalidate, dispose }
 }
