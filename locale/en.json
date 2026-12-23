@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "File view",
-    "description": "Extends the right Sidebar file preview with additional formats via a lightweight viewer registry. Currently supports streaming video playback (.mp4, .webm, .ogv, .mov, .m4v, .mkv, .avi, .3gp) with HTTP Range seeking. Click any supported video file in the Files sidebar to preview it. Disabling the plugin restores the default unsupported-file view."
+    "description": "Click a video in the Files sidebar to stream and seek. Supports MP4, WebM, OGV, MOV, M4V, MKV, AVI and 3GP, depending on available codecs. Companion audio extraction requires a verified local file. Disabling the plugin restores the default preview."
   }
 }

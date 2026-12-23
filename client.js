@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useEffect, useMemo, useRef, useState } = React
+    const { useEffect, useRef, useState } = React
 
     const NS = 'fileView'
     const MEDIA_ENDPOINT = 'api/file-view-media'
@@ -16,7 +16,8 @@ window.__ModuleLoader__.load({
       en: {
         videoTitle: 'Video',
         loading: 'Loading preview...',
-        unsupported: 'Unable to play this video. The container or codec may not be supported by this browser.',
+        unavailable: 'Cannot read the video. Check that the file is still available, then reopen the preview.',
+        playbackFailed: 'Cannot play this video. The file may have changed, become unreadable, or use an unsupported codec.',
         retry: 'Retry',
         duration: 'Duration',
         resolution: 'Resolution',
@@ -30,7 +31,8 @@ window.__ModuleLoader__.load({
       zh: {
         videoTitle: '视频',
         loading: '正在加载预览...',
-        unsupported: '无法播放该视频，当前浏览器可能不支持此封装或编码格式。',
+        unavailable: '无法读取视频。请确认文件仍可访问，然后重新打开预览。',
+        playbackFailed: '无法播放视频。文件可能已更改、无法读取，或当前环境不支持该格式。',
         retry: '重试',
         duration: '时长',
         resolution: '分辨率',
@@ -61,12 +63,10 @@ window.__ModuleLoader__.load({
       return dot > 0 ? base.slice(dot + 1).toLowerCase() : ''
     }
 
-    function buildRouteUrl(endpoint, absolutePath, version, revision) {
-      if (!absolutePath) return undefined
+    function buildRouteUrl(endpoint, address, version, revision) {
       const base = document.baseURI
       if (!/^https?:/i.test(base) && !base.startsWith('dsh-app://app/')) return undefined
-      const params = new URLSearchParams({ path: absolutePath, rev: String(revision) })
-      if (version) params.set('v', version)
+      const params = new URLSearchParams({ address, v: version, rev: String(revision) })
       return new URL(`${endpoint}?${params.toString()}`, base).href
     }
 
@@ -92,28 +92,33 @@ window.__ModuleLoader__.load({
       return `${value >= 10 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`
     }
 
-    function VideoBody(props) {
-      const { content, resourceAddress, t, useResource } = props
+    function VideoBody({ content, resourceAddress, t, useResource }) {
       const meta = useResource(resourceAddress)
-      const request = content && content.kind === 'renderer' ? content : undefined
-      const absolutePath = meta && meta.value ? meta.value.absolutePath : undefined
-      const version = meta && meta.value ? meta.value.version : undefined
-      const fileBytes = meta && meta.value ? meta.value.bytes : undefined
-      const revision = request ? request.revision : 0
+      const unavailable = !meta.value && meta.status !== 'loading'
+      useEffect(() => {
+        if (unavailable && content.kind === 'renderer') content.failed()
+      }, [content, unavailable])
+      if (content.kind !== 'renderer') return null
+      if (!meta.value) {
+        return h('div', { style: centerBoxStyle, role: unavailable ? 'alert' : 'status' },
+          h('p', { style: statusTextStyle }, t(unavailable ? 'unavailable' : 'loading')),
+        )
+      }
+      return h(VideoPlayer, {
+        key: `${resourceAddress}:${content.revision}`,
+        resourceAddress, request: content, file: meta.value, t,
+      })
+    }
 
-      const mediaUrl = useMemo(
-        () => buildRouteUrl(MEDIA_ENDPOINT, absolutePath, version, revision),
-        [absolutePath, version, revision],
-      )
-      const audioUrl = useMemo(
-        () => buildRouteUrl(AUDIO_ENDPOINT, absolutePath, version, revision),
-        [absolutePath, version, revision],
-      )
-
-      const preEnableAudio = useMemo(
-        () => !SUPPORTS_AAC && PROPRIETARY_AUDIO_EXTS.has(extOf(absolutePath)),
-        [absolutePath],
-      )
+    function VideoPlayer({ resourceAddress, request, file, t }) {
+      // The sidebar decides when to reload. A metadata notification alone must
+      // not replace the playing source while automatic refresh is paused.
+      const [{ version, fileBytes, mediaUrl, audioUrl }] = useState(() => ({
+        version: file.version,
+        fileBytes: file.bytes,
+        mediaUrl: buildRouteUrl(MEDIA_ENDPOINT, resourceAddress, file.version, request.revision),
+        audioUrl: buildRouteUrl(AUDIO_ENDPOINT, resourceAddress, file.version, request.revision),
+      }))
 
       const videoRef = useRef(null)
       const audioRef = useRef(null)
@@ -121,19 +126,15 @@ window.__ModuleLoader__.load({
 
       const [info, setInfo] = useState(null)
       const [failed, setFailed] = useState(false)
-      const [wantAudioUrl, setWantAudioUrl] = useState(null)
+      const [wantAudio, setWantAudio] = useState(() => !SUPPORTS_AAC && PROPRIETARY_AUDIO_EXTS.has(extOf(file.absolutePath)))
       // 'idle' | 'loading' | 'ready' | 'none'
       const [audioState, setAudioState] = useState('idle')
       const [volume, setVolume] = useState(1)
       const [muted, setMuted] = useState(false)
-      const wantAudio = preEnableAudio || wantAudioUrl === mediaUrl
 
       useEffect(() => {
-        nativeAudioRef.current = false
-        setInfo(null)
-        setFailed(false)
-        setAudioState('idle')
-      }, [mediaUrl])
+        if (!mediaUrl) request.failed()
+      }, [mediaUrl, request])
 
       // Probe /api/file-view-audio via HEAD so silent videos (204) never trigger media errors.
       useEffect(() => {
@@ -142,7 +143,7 @@ window.__ModuleLoader__.load({
         setAudioState('loading')
         fetch(audioUrl, { method: 'HEAD', signal: controller.signal })
           .then((res) => {
-            if (controller.signal.aborted) return
+            if (controller.signal.aborted || nativeAudioRef.current) return
             setAudioState(res.status === 200 || res.status === 206 ? 'ready' : 'none')
           })
           .catch(() => {
@@ -185,20 +186,12 @@ window.__ModuleLoader__.load({
         return true
       }
 
-      if (!request) return null
-
-      if (!mediaUrl) {
-        return h('div', { style: centerBoxStyle },
-          h('p', { style: statusTextStyle }, t('loading')),
-        )
-      }
-
-      if (failed) {
+      if (failed || !mediaUrl) {
         return h('div', { style: centerBoxStyle, role: 'alert' },
-          h('p', { style: statusTextStyle }, t('unsupported')),
+          h('p', { style: statusTextStyle }, t(mediaUrl ? 'playbackFailed' : 'unavailable')),
           h('button', {
             type: 'button',
-            onClick: () => { setFailed(false); request.reload() },
+            onClick: request.reload,
             style: retryButtonStyle,
           }, t('retry')),
         )
@@ -228,7 +221,7 @@ window.__ModuleLoader__.load({
             onLoadedMetadata: (e) => {
               const el = e.currentTarget
               setInfo({ width: el.videoWidth, height: el.videoHeight, duration: el.duration })
-              if (version) request.loaded(version)
+              request.loaded(version)
             },
             onPlay: syncPlay,
             onPlaying: syncPlay,
@@ -265,7 +258,7 @@ window.__ModuleLoader__.load({
               }
               if (!wantAudio && audioState === 'idle' && !video.paused && video.currentTime > 0.35
                 && typeof decoded === 'number' && decoded === 0) {
-                setWantAudioUrl(mediaUrl)
+                setWantAudio(true)
                 return
               }
               const audio = audioRef.current
@@ -301,7 +294,7 @@ window.__ModuleLoader__.load({
               title: muted || volume === 0 ? t('unmute') : t('mute'),
               'aria-label': muted || volume === 0 ? t('unmute') : t('mute'),
               onClick: () => {
-                const nextMuted = !muted
+                const nextMuted = !(muted || volume === 0)
                 const nextVol = !nextMuted && volume === 0 ? 1 : volume
                 setMuted(nextMuted)
                 if (nextVol !== volume) setVolume(nextVol)

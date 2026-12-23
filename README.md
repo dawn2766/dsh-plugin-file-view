@@ -4,9 +4,15 @@
 
 轻量、零依赖、可扩展的 DeepSeek Harness (DSH) 插件，为右侧栏增加更多文件格式的预览支持。
 
+**版本要求：** 插件 `0.3.0` 仅支持 DSH `^0.4.0-alpha.1`（从 `0.4.0-alpha.1` 开始的 0.4 系列），不兼容 DSH 0.3 及更早版本。
+
 ## 支持格式
 
-- **视频**：`.mp4`、`.webm`、`.ogv`、`.mov`、`.m4v`、`.mkv`、`.avi`、`.3gp`（通过 `/api/file-view-media` 提供带鉴权的 HTTP Range 流式播放；当 Electron 运行时缺少 AAC 等专有音频解码器时，自动通过 `/api/file-view-audio` 调用 `ffmpeg`、Windows Media Foundation 或 macOS `afconvert` 提供同步伴音）。
+- **视频**：`.mp4`、`.webm`、`.ogv`、`.mov`、`.m4v`、`.mkv`、`.avi`、`.3gp`。实际能否播放取决于浏览器或 Electron 支持的编码。
+
+在右侧栏的文件列表中点击视频即可播放、暂停和拖动进度。关闭自动刷新时，文件变更不会直接重置播放器；点击预览栏的重新加载按钮可切换到新版本。
+
+视频和伴音通过 DSH 鉴权的 HTTP Range 路由读取。两个路由都使用预览资源所属的会话解析文件，不再接受单独的 `path` 参数。若缺少 AAC 等音频解码器，插件仅对 DSH 能确认映射到本机的文件尝试用 `ffmpeg`、Windows Media Foundation 或 macOS `afconvert` 提取同步伴音。无本机映射时仍可播放浏览器原生支持的音视频。
 
 ## 安装
 

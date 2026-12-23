@@ -1,17 +1,22 @@
 {
   "name": "dsh-plugin-file-view",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Lightweight, extensible file preview plugin for the DeepSeek Harness sidebar (currently adds video preview with audio codec compatibility).",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dawn2766/dsh-plugin-file-view.git"
+  },
   "type": "module",
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": "^0.4.0-alpha.1"
   },
   "scripts": {
     "test": "node --test"
   },
   "exports": {
     ".": "./index.js",
+    "./package.json": "./package.json",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"

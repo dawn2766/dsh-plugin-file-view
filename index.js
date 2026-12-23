@@ -27,6 +27,12 @@ const BASE_HEADERS = {
 }
 
 const FS_ERROR_STATUS = {
+  'gateway/bad-request': 400,
+  'gateway/cancelled': 499,
+  'workspace-file/not-found': 404,
+  'workspace-file/not-regular-file': 403,
+  'workspace-file/outside-workspace': 403,
+  'workspace-file/too-large': 413,
   FS_NOT_FOUND: 404,
   FS_NOT_REGULAR_FILE: 403,
   FS_PERMISSION_DENIED: 403,
@@ -86,22 +92,36 @@ function mapFsError(method, error) {
   throw error
 }
 
-async function resolveAllowedFile(request, fs) {
-  const params = new URL(request.url).searchParams
-  const filePath = params.get('path')
-  if (!filePath || filePath.includes('\0') || !isAbsolute(filePath)) {
-    return { error: fail(request.method, 400, 'absolute path required') }
+// Preserve the address's own Session and any leading slashes or `..` segments.
+// A URL parser would normalize the path before the Session filesystem sees it.
+function sessionFile(address) {
+  const match = /^dsh-resource:\/\/file\/session\/([^/?#]+)\/([^?#]+)/.exec(address)
+  if (!match) return null
+  try {
+    const sessionId = decodeURIComponent(match[1])
+    const path = decodeURIComponent(match[2])
+    if (sessionId.includes('\0') || path.includes('\0')) return null
+    return { sessionId, path }
+  } catch {
+    return null
   }
-  const target = await fs.resolve(filePath, { signal: request.signal })
-  const info = await fs.stat(target, request.signal)
-  if (!info) return { error: fail(request.method, 404, 'not found') }
-  if (info.type !== 'file') return { error: fail(request.method, 403, 'not a regular file') }
-  const ext = extname(target.displayPath || filePath).toLowerCase()
+}
+
+async function resolveAllowedFile(request, workspaceFiles) {
+  const params = new URL(request.url).searchParams
+  const file = sessionFile(params.get('address'))
+  if (!file) return { error: fail(request.method, 400, 'session file address required') }
+  const scope = await workspaceFiles.scopeOf(file.sessionId, request.signal)
+  if (!scope) return { error: fail(request.method, 404, 'session not found') }
+  // Use the same regular-file and final-symlink checks as the sidebar.
+  const info = await workspaceFiles.stat(scope, file.path, request.signal)
+  const ext = extname(info.absolutePath).toLowerCase()
   if (!Object.hasOwn(MIME_BY_EXT, ext)) {
     return { error: fail(request.method, 403, 'unsupported file type') }
   }
-  const versioned = Boolean(info.version) && params.get('v') === info.version
-  return { target, info, mimeType: MIME_BY_EXT[ext], versioned }
+  const version = params.get('v')
+  if (version && version !== info.version) return { error: fail(request.method, 409, 'file changed') }
+  return { info, mimeType: MIME_BY_EXT[ext], versioned: Boolean(version) }
 }
 
 function streamRange(fs, target, start, end, signal, chunkSize = MAX_CHUNK_BYTES) {
@@ -185,14 +205,16 @@ async function serveLocalFile(request, filePath, size, mimeType, versioned, maxC
   })
 }
 
-export async function serveMedia(request, fs, maxChunk = MAX_CHUNK_BYTES) {
+export async function serveMedia(request, { workspaceFiles, fs }, maxChunk = MAX_CHUNK_BYTES) {
   try {
-    const resolved = await resolveAllowedFile(request, fs)
+    const resolved = await resolveAllowedFile(request, workspaceFiles)
     if (resolved.error) return resolved.error
-    const { target, info, mimeType, versioned } = resolved
-    if (typeof info.size !== 'number' || info.size < 0) return fail(request.method, 500, 'unavailable file size')
+    const { info, mimeType, versioned } = resolved
+    if (!Number.isSafeInteger(info.bytes) || info.bytes < 0) return fail(request.method, 500, 'unavailable file size')
+    const target = await fs.resolve(info.absolutePath, { signal: request.signal })
+    if (fs.processPath(target) !== info.absolutePath) return fail(request.method, 409, 'file changed')
     return await serveByteSource(request, {
-      size: info.size,
+      size: info.bytes,
       mimeType,
       versioned,
       maxChunk,
@@ -204,16 +226,23 @@ export async function serveMedia(request, fs, maxChunk = MAX_CHUNK_BYTES) {
   }
 }
 
-export async function serveAudio(request, fs, audioCache, maxChunk = MAX_CHUNK_BYTES) {
+export async function serveAudio(request, { workspaceFiles, fs }, audioCache, maxChunk = MAX_CHUNK_BYTES) {
   try {
-    const resolved = await resolveAllowedFile(request, fs)
+    const resolved = await resolveAllowedFile(request, workspaceFiles)
     if (resolved.error) return resolved.error
-    const { target, info, versioned } = resolved
+    const { info, versioned } = resolved
 
-    const localPath = typeof fs.processPath === 'function' ? fs.processPath(target) : null
-    if (!localPath || !(await access(localPath).then(() => true, () => false))) return noContent()
+    // An execution host can have a different file at the same absolute path.
+    // Only send a verified Host path to the local decoder.
+    const localPath = info.absolutePath
+    if (!isAbsolute(localPath)) return noContent()
+    const mapped = fs.processPathFromHostPath(localPath)
+    if (mapped === undefined) return noContent()
+    const target = await fs.resolve(mapped, { signal: request.signal })
+    if (fs.processPath(target) !== localPath) return noContent()
+    if (!(await access(localPath).then(() => true, () => false))) return noContent()
 
-    const cacheKey = `${target.targetKey || localPath}\0${info.version || ''}`
+    const cacheKey = `${target.targetKey}\0${info.version}`
     for (let attempt = 0; attempt < 2; attempt++) {
       const extracted = await audioCache.getOrExtract(cacheKey, localPath, request.signal)
       if (extracted.kind !== 'audio') return noContent()
@@ -234,23 +263,23 @@ export async function serveAudio(request, fs, audioCache, maxChunk = MAX_CHUNK_B
   }
 }
 
-export const inject = ['connection', 'fs']
+export const inject = ['connection', 'workspaceFiles', 'fs']
 
 export function apply(ctx) {
   const audioCache = createAudioCache()
-  ctx.effect(() => () => { audioCache.dispose() }, 'dsh-plugin-file-view: audio cache')
+  ctx.effect(() => () => audioCache.dispose(), 'dsh-plugin-file-view: audio cache')
 
   ctx.effect(() => ctx.connection.fetch.register({
     path: MEDIA_ROUTE,
     methods: ['GET', 'HEAD'],
     requestBody: 'buffered',
-    fetch: (request) => serveMedia(request, ctx.fs),
+    fetch: (request) => serveMedia(request, ctx),
   }), 'dsh-plugin-file-view: /api/file-view-media')
 
   ctx.effect(() => ctx.connection.fetch.register({
     path: AUDIO_ROUTE,
     methods: ['GET', 'HEAD'],
     requestBody: 'buffered',
-    fetch: (request) => serveAudio(request, ctx.fs, audioCache),
+    fetch: (request) => serveAudio(request, ctx, audioCache),
   }), 'dsh-plugin-file-view: /api/file-view-audio')
 }
